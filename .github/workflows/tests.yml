@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install dependencies in Docker
+        run: docker compose run --build --rm test composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Validate Composer metadata
+        run: docker compose run --rm test composer validate --strict --no-check-publish
+
+      - name: Run test suite in Docker
+        run: docker compose run --rm test composer test
