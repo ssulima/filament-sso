@@ -5,6 +5,7 @@ namespace Ssulima\FilamentSso\Services;
 use Filament\Models\Contracts\FilamentUser;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Ssulima\FilamentSso\Contracts\RoleAssigner;
@@ -111,11 +112,40 @@ class ConfigRoleAssigner implements RoleAssigner
             return;
         }
 
-        $user->forceFill([$column => $role])->saveQuietly();
+        $multiple = $this->boolean($this->option($config, 'column.multiple', false));
+        $sync = $this->boolean($config['sync'] ?? false);
+
+        if (! $multiple) {
+            $user->forceFill([$column => $role])->saveQuietly();
+
+            $this->logAssigned($provider, $user, $role, $guard, 'column', [
+                'strategy' => 'database',
+                'column' => $column,
+                'multiple' => false,
+            ]);
+
+            return;
+        }
+
+        $roles = $this->readRoleList($user, $column);
+
+        if ($sync) {
+            $roles = [];
+        }
+
+        if (! in_array($role, $roles, true)) {
+            $roles[] = $role;
+        }
+
+        $roles = array_values(array_unique($roles));
+        $this->writeRoleList($user, $column, $roles, $this->option($config, 'column.cast', 'auto'));
 
         $this->logAssigned($provider, $user, $role, $guard, 'column', [
             'strategy' => 'database',
             'column' => $column,
+            'multiple' => true,
+            'roles' => $roles,
+            'synced' => $sync,
         ]);
     }
 
@@ -462,6 +492,62 @@ class ConfigRoleAssigner implements RoleAssigner
         }
 
         return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? $default;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function readRoleList(Model $user, string $column): array
+    {
+        $value = $user->getAttribute($column);
+
+        if ($value instanceof Collection) {
+            $value = $value->all();
+        } elseif (is_object($value)) {
+            $value = (array) $value;
+        } elseif (is_string($value)) {
+            $decoded = json_decode($value, true);
+            $value = is_array($decoded)
+                ? $decoded
+                : ($value === '' ? [] : [$value]);
+        }
+
+        if (! is_array($value)) {
+            return [];
+        }
+
+        $roles = [];
+
+        foreach ($value as $item) {
+            if (is_string($item) && $item !== '') {
+                $roles[] = $item;
+            } elseif (is_scalar($item)) {
+                $roles[] = (string) $item;
+            }
+        }
+
+        return array_values(array_unique($roles));
+    }
+
+    /**
+     * @param  list<string>  $roles
+     */
+    private function writeRoleList(Model $user, string $column, array $roles, mixed $cast): void
+    {
+        $cast = is_string($cast) ? strtolower($cast) : 'auto';
+
+        if ($cast === 'auto') {
+            $declared = $user->getCasts()[$column] ?? null;
+            $cast = is_string($declared) ? strtolower(explode(':', $declared)[0]) : 'json_string';
+        }
+
+        $value = match ($cast) {
+            'array', 'json', 'collection' => $roles,
+            'object' => (object) $roles,
+            default => json_encode(array_values($roles), JSON_THROW_ON_ERROR),
+        };
+
+        $user->forceFill([$column => $value])->saveQuietly();
     }
 
     private function logAssigned(string $provider, Model $user, string $role, string $guard, string $driver, array $extra = []): void

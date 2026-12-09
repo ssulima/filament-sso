@@ -40,6 +40,7 @@ class RoleAssignmentTest extends TestCase
             $table->id();
             $table->string('name');
             $table->string('role')->nullable();
+            $table->text('roles')->nullable();
         });
 
         Schema::create('user_roles', function (Blueprint $table): void {
@@ -80,6 +81,44 @@ class RoleAssignmentTest extends TestCase
         app(ConfigRoleAssigner::class)->assign($user, 'administrator', 'unicorn');
 
         $this->assertSame('administrator', DB::table('users')->where('id', $user->getKey())->value('role'));
+    }
+
+    public function test_column_driver_can_append_roles_as_a_json_array(): void
+    {
+        $user = $this->createUser();
+        config([
+            'sso.role_assignment.drivers' => ['column'],
+            'sso.role_assignment.column.name' => 'roles',
+            'sso.role_assignment.column.multiple' => true,
+            'sso.role_assignment.column.cast' => 'json_string',
+            'sso.role_assignment.sync' => false,
+        ]);
+
+        $assigner = app(ConfigRoleAssigner::class);
+        $assigner->assign($user, 'administrator', 'unicorn');
+        $assigner->assign($user, 'viewer', 'unicorn');
+        $assigner->assign($user, 'viewer', 'unicorn');
+
+        $this->assertSame(
+            ['administrator', 'viewer'],
+            json_decode((string) DB::table('users')->where('id', $user->getKey())->value('roles'), true),
+        );
+    }
+
+    public function test_column_driver_can_sync_and_use_an_eloquent_array_cast(): void
+    {
+        $id = DB::table('users')->insertGetId(['name' => 'List User', 'roles' => json_encode(['stale'])]);
+        $user = RoleListAssignmentUser::query()->findOrFail($id);
+        config([
+            'sso.role_assignment.drivers' => ['column'],
+            'sso.role_assignment.column.name' => 'roles',
+            'sso.role_assignment.column.multiple' => true,
+            'sso.role_assignment.sync' => true,
+        ]);
+
+        app(ConfigRoleAssigner::class)->assign($user, 'administrator', 'unicorn');
+
+        $this->assertSame(['administrator'], $user->fresh()->roles);
     }
 
     public function test_assignment_does_nothing_when_disabled(): void
@@ -375,3 +414,9 @@ class RoleAssignmentUser extends AuthenticatableUser implements FilamentUser
     }
 }
 
+
+
+class RoleListAssignmentUser extends RoleAssignmentUser
+{
+    protected $casts = ['roles' => 'array'];
+}

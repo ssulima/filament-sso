@@ -73,6 +73,13 @@ return [
 
         'column' => [
             'name' => 'role',
+            // Store several roles in one column (for example users.roles JSON).
+            // With multiple enabled, sync=false appends the mapped role and
+            // sync=true replaces the list with the mapped role.
+            'multiple' => false,
+            // auto | array | json | collection | object | json_string.
+            // auto uses the model cast; without a cast it writes a JSON string.
+            'cast' => 'auto',
         ],
 
         'pivot' => [
