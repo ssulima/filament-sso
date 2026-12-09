@@ -70,6 +70,10 @@ return [
         'sync' => false,
         // Reject sign-in when role assignment throws (default: log and continue).
         'fail_on_error' => false,
+        // Assign roles before canAccessPanel(). Enable when panel access depends on
+        // the mapped roles. A user denied by canAccessPanel() may still receive the
+        // role rows; the sign-in itself is still rejected.
+        'before_authorization' => false,
 
         'column' => [
             'name' => 'role',

@@ -78,15 +78,16 @@ All of these can be set per provider under `sso.providers.{key}.provisioning`.
 
 ## Role assignment
 
-Persisting roles is opt-in and disabled by default. When enabled, it runs after every successfully resolved user (pre-linked, auto-linked, or provisioned) and after `canAccessPanel()` allows access. Every group that matches `group_map` (and every role name resolved through `roles_claim` + `role_map`) is assigned; `role_priority` only decides which one is the **primary** role passed to `UserResolver` and used by single-value storage:
+Persisting roles is opt-in and disabled by default. When enabled, it runs after every successfully resolved user (pre-linked, auto-linked, or provisioned). By default it runs **after** `canAccessPanel()` allows access. If the panel policy itself depends on the mapped role (for example `canAccessPanel()` checks `hasRole('admin')`), enable `before_authorization => true` so new accounts receive their roles before the access check; a user denied by the policy may still receive role rows, but the sign-in is rejected. Every group that matches `group_map` (and every role name resolved through `roles_claim` + `role_map`) is assigned; `role_priority` only decides which one is the **primary** role passed to `UserResolver` and used by single-value storage:
 
 ```php
 // config/sso.php
 'role_assignment' => [
     'enabled' => true,
     'drivers' => ['column'],   // any of: column, pivot, roles_table
-    'sync' => false,           // remove roles other than the mapped one
+    'sync' => false,           // remove roles other than the mapped ones
     'fail_on_error' => false,  // true = reject sign-in when the mapped role cannot be applied
+    'before_authorization' => false, // true = write roles before canAccessPanel()
 
     'column' => [
         'name' => 'role',      // users.<column>

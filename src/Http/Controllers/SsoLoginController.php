@@ -270,6 +270,19 @@ class SsoLoginController
                 'user_class' => $user::class,
             ]);
 
+            $stage = 'role_assignment';
+            $rolesAssigned = false;
+
+            if ($this->roleAssignmentBeforeAuthorization($provider)) {
+                $failure = $this->assignRoles($container, $user, $mappedRoles, $role, $provider, $panel, $claims, $identityHash);
+
+                if ($failure !== null) {
+                    return $failure;
+                }
+
+                $rolesAssigned = true;
+            }
+
             $stage = 'authorization';
             if (! $user->canAccessPanel($panel)) {
                 Log::info('SSO resolved user cannot access the panel.', [
@@ -283,32 +296,11 @@ class SsoLoginController
                 return $this->rejectLogin($provider, 'authorization', 'local_panel_access_denied', $panel, $identityHash);
             }
 
-            $stage = 'role_assignment';
-            if ($container->bound(RoleAssigner::class)) {
-                $guard = $panel->getAuthGuard();
+            if (! $rolesAssigned) {
+                $failure = $this->assignRoles($container, $user, $mappedRoles, $role, $provider, $panel, $claims, $identityHash);
 
-                Log::debug('SSO applying the mapped role to the local account.', [
-                    'provider' => $provider,
-                    'stage' => 'role_assignment',
-                    'identity_hash' => $identityHash,
-                    'user_id' => $user->getAuthIdentifier(),
-                    'role' => $role,
-                    'guard' => $guard,
-                ]);
-
-                try {
-                    $assigner = $container->make(RoleAssigner::class);
-
-                    if ($assigner instanceof MultiRoleAssigner) {
-                        $assigner->assignMany($user, $mappedRoles, $provider, $guard, $claims);
-                    } else {
-                        $assigner->assign($user, $role, $provider, $guard, $claims);
-                    }
-                } catch (Throwable) {
-                    // ConfigRoleAssigner (or a custom implementation) has already logged the failure.
-                    if ($this->roleAssignmentFailsClosed($provider)) {
-                        return $this->failedLogin($provider, $panel);
-                    }
+                if ($failure !== null) {
+                    return $failure;
                 }
             }
 
@@ -385,15 +377,85 @@ class SsoLoginController
         return $plugin instanceof SsoPlugin && $plugin->allowsProvider($provider);
     }
 
+    /**
+     * @param  list<string>  $roles
+     * @param  array<string, mixed>  $claims
+     */
+    private function assignRoles(
+        Container $container,
+        Authenticatable&FilamentUser $user,
+        array $roles,
+        string $primaryRole,
+        string $provider,
+        Panel $panel,
+        array $claims,
+        ?string $identityHash,
+    ): ?RedirectResponse {
+        if (! $container->bound(RoleAssigner::class)) {
+            return null;
+        }
+
+        $guard = $panel->getAuthGuard();
+
+        Log::debug('SSO applying the mapped role to the local account.', [
+            'provider' => $provider,
+            'stage' => 'role_assignment',
+            'identity_hash' => $identityHash,
+            'user_id' => $user->getAuthIdentifier(),
+            'role' => $primaryRole,
+            'roles' => $roles,
+            'guard' => $guard,
+        ]);
+
+        try {
+            $assigner = $container->make(RoleAssigner::class);
+
+            if ($assigner instanceof MultiRoleAssigner) {
+                $assigner->assignMany($user, $roles, $provider, $guard, $claims);
+            } else {
+                $assigner->assign($user, $primaryRole, $provider, $guard, $claims);
+            }
+        } catch (Throwable) {
+            // ConfigRoleAssigner (or a custom implementation) has already logged the failure.
+            if ($this->roleAssignmentFailsClosed($provider)) {
+                return $this->failedLogin($provider, $panel);
+            }
+        }
+
+        return null;
+    }
+
     private function roleAssignmentFailsClosed(string $provider): bool
     {
-        $providerConfig = config("sso.providers.{$provider}.role_assignment");
-        $value = is_array($providerConfig) && array_key_exists('fail_on_error', $providerConfig)
-            ? $providerConfig['fail_on_error']
-            : config('sso.role_assignment.fail_on_error', false);
-
-        return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
+        return $this->boolean($this->roleAssignmentSetting($provider, 'fail_on_error', false));
     }
+
+    private function roleAssignmentBeforeAuthorization(string $provider): bool
+    {
+        return $this->boolean($this->roleAssignmentSetting($provider, 'before_authorization', false));
+    }
+
+    private function roleAssignmentSetting(string $provider, string $key, mixed $default): mixed
+    {
+        $providerConfig = config("sso.providers.{$provider}.role_assignment");
+
+        if (is_array($providerConfig) && array_key_exists($key, $providerConfig)) {
+            return $providerConfig[$key];
+        }
+
+        return config("sso.role_assignment.{$key}", $default);
+    }
+
+    private function boolean(mixed $value, bool $default = false): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? $default;
+    }
+
+
 
     /**
      * @param  array{provider: string, state: string, nonce: string, code_verifier: string, expires_at: int, panel_id: string}  $transaction

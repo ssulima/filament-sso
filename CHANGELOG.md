@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-09
+
+### Added
+
+- `role_assignment.before_authorization` to write roles before `canAccessPanel()` when panel access depends on the mapped roles. Disabled by default; can be overridden per provider. A user denied by the panel policy may still receive role rows, but the sign-in remains rejected.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

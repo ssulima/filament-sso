@@ -11,6 +11,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Auth\User as AuthenticatableUser;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Livewire\LivewireServiceProvider;
 use Ssulima\FilamentSso\Contracts\RoleAssigner;
@@ -81,6 +82,85 @@ class RoleAssignmentTest extends TestCase
         app(ConfigRoleAssigner::class)->assign($user, 'administrator', 'unicorn');
 
         $this->assertSame('administrator', DB::table('users')->where('id', $user->getKey())->value('role'));
+    }
+
+    public function test_roles_can_be_written_before_can_access_panel_when_enabled(): void
+    {
+        [$response, $panel, $user] = $this->completeRoleGateCallback(beforeAuthorization: true);
+
+        $response->assertRedirect($panel->getUrl());
+        $this->assertSame('admin', DB::table('users')->where('id', $user->getKey())->value('role'));
+    }
+
+    public function test_roles_are_not_written_before_a_denied_access_check_by_default(): void
+    {
+        [$response, $panel, $user] = $this->completeRoleGateCallback(beforeAuthorization: false);
+
+        $response->assertRedirect($panel->getLoginUrl());
+        $response->assertSessionHas('sso_error');
+        $this->assertNull(DB::table('users')->where('id', $user->getKey())->value('role'));
+    }
+
+    private function completeRoleGateCallback(bool $beforeAuthorization): array
+    {
+        $id = DB::table('users')->insertGetId(['name' => 'Gate User']);
+        $user = RoleGateUser::query()->findOrFail($id);
+
+        $panel = Panel::make()->id('dashboard')->path('dashboard')->login()->plugin(SsoPlugin::make());
+        app(PanelRegistry::class)->register($panel);
+        Route::get('/dashboard/login', static fn () => 'login')->name('filament.dashboard.auth.login');
+
+        config([
+            'sso.providers.unicorn' => [
+                'name' => 'Unicorn',
+                'issuer' => 'https://idp.test',
+                'client_id' => 'client',
+                'client_secret' => 'secret',
+                'bypass_mfa' => true,
+                'groups_claim' => 'groups',
+                'group_map' => ['admin-group' => 'admin'],
+            ],
+            'sso.role_priority' => ['admin'],
+            'sso.default_role' => null,
+            'sso.role_assignment.enabled' => true,
+            'sso.role_assignment.drivers' => ['column'],
+            'sso.role_assignment.column.name' => 'role',
+            'sso.role_assignment.sync' => true,
+            'sso.role_assignment.before_authorization' => $beforeAuthorization,
+        ]);
+
+        $claims = [
+            'iss' => 'https://idp.test',
+            'sub' => 'subject-1',
+            'groups' => ['admin-group'],
+        ];
+        $oidc = \Mockery::mock(OidcClient::class);
+        $oidc->shouldReceive('isConfigured')->once()->andReturn(true);
+        $oidc->shouldReceive('authenticate')->once()->andReturn($claims);
+        $oidc->shouldReceive('claimList')->once()->andReturn(['admin-group']);
+        app()->instance(OidcClient::class, $oidc);
+
+        app()->instance(UserResolver::class, new class($user) implements UserResolver
+        {
+            public function __construct(private RoleGateUser $user) {}
+
+            public function resolve(string $provider, array $claims, Panel $panel, string $role): (Authenticatable&FilamentUser)|null
+            {
+                return $this->user;
+            }
+        });
+
+        $response = $this->withSession(['sso.oidc' => [hash('sha256', 'expected-state') => [
+            'provider' => 'unicorn',
+            'state' => 'expected-state',
+            'nonce' => 'nonce',
+            'code_verifier' => 'verifier',
+            'expires_at' => now()->addMinutes(5)->timestamp,
+            'created_at' => now()->timestamp,
+            'panel_id' => 'dashboard',
+        ]]])->get('/auth/sso/unicorn/callback?state=expected-state&code=authorization-code');
+
+        return [$response, $panel, $user];
     }
 
     public function test_callback_maps_and_assigns_every_group_role(): void
@@ -546,4 +626,13 @@ class RoleAssignmentUser extends AuthenticatableUser implements FilamentUser
 class RoleListAssignmentUser extends RoleAssignmentUser
 {
     protected $casts = ['roles' => 'array'];
+}
+
+
+class RoleGateUser extends RoleAssignmentUser
+{
+    public function canAccessPanel(Panel $panel): bool
+    {
+        return $this->role === 'admin';
+    }
 }
