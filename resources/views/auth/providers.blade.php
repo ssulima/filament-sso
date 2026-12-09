@@ -1,8 +1,12 @@
+@php
+    $translate = static fn (mixed $message): mixed => \Ssulima\FilamentSso\Services\SsoTranslator::fromDeferred($message) ?? $message;
+@endphp
+
 @if (session('sso_error'))
     <x-filament::callout
         color="danger"
         icon="heroicon-o-exclamation-circle"
-        :description="session('sso_error')"
+        :description="$translate(session('sso_error'))"
     />
 @endif
 
@@ -10,14 +14,14 @@
     <x-filament::callout
         color="info"
         icon="heroicon-o-information-circle"
-        :description="session('sso_notice')"
+        :description="$translate(session('sso_notice'))"
     />
 @endif
 
 @if ($providers !== [])
     <details class="mt-4" style="display: block; width: 100%;">
         <summary class="cursor-pointer text-sm text-gray-500 hover:text-gray-700" style="display: block; width: 100%; text-align: center;">
-            {{ config('sso.login_methods_label', 'Other sign-in methods') }}
+            {{ $loginMethodsLabel }}
         </summary>
 
         <div class="space-y-2" style="width: 100%; margin-top: 1.5rem;">

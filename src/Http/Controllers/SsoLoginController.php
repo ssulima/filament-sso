@@ -13,12 +13,16 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Ssulima\FilamentSso\Contracts\RoleAssigner;
 use Ssulima\FilamentSso\Contracts\RoleMapper;
 use Ssulima\FilamentSso\Contracts\UserResolver;
 use Ssulima\FilamentSso\Exceptions\OidcException;
 use Ssulima\FilamentSso\Exceptions\SsoLinkPending;
 use Ssulima\FilamentSso\Filament\SsoPlugin;
 use Ssulima\FilamentSso\Services\OidcClient;
+use Ssulima\FilamentSso\Services\OidcIdentityHasher;
+use Ssulima\FilamentSso\Services\SsoClaimRedactor;
+use Ssulima\FilamentSso\Services\SsoTranslator;
 use Throwable;
 
 class SsoLoginController
@@ -37,12 +41,16 @@ class SsoLoginController
             return $this->rejectLogin($provider, 'panel', 'sso_plugin_not_registered');
         }
 
+        if (! $this->panelAllowsProvider($panel, $provider)) {
+            return $this->rejectLogin($provider, 'panel', 'provider_not_allowed_for_panel', $panel);
+        }
+
         if (! $oidc->isConfigured($provider)) {
             return $this->rejectLogin($provider, 'configuration', 'missing_or_invalid_configuration', $panel);
         }
 
         try {
-            $authorizationRequest = $oidc->createAuthorizationRequest($provider, route('sso.callback', ['provider' => $provider]));
+            $authorizationRequest = $oidc->createAuthorizationRequest($provider, $this->redirectUri($provider));
 
             $this->storeTransaction($request, [
                 'provider' => $provider,
@@ -113,6 +121,12 @@ class SsoLoginController
 
         $this->consumeTransaction($request, $stateKey, $transactions);
 
+        Log::debug('SSO callback transaction accepted.', [
+            'provider' => $provider,
+            'stage' => 'callback',
+            'panel_id' => $transaction['panel_id'],
+        ]);
+
         if ($transaction['expires_at'] <= now()->timestamp) {
             return $this->rejectLogin($provider, 'callback', 'transaction_expired');
         }
@@ -121,6 +135,10 @@ class SsoLoginController
 
         if ($panel === null) {
             return $this->rejectLogin($provider, 'panel', 'sso_plugin_not_registered');
+        }
+
+        if (! $this->panelAllowsProvider($panel, $provider)) {
+            return $this->rejectLogin($provider, 'panel', 'provider_not_allowed_for_panel', $panel);
         }
 
         if (! is_string($code) || $code === '') {
@@ -137,44 +155,143 @@ class SsoLoginController
             $claims = $oidc->authenticate(
                 $provider,
                 $code,
-                route('sso.callback', ['provider' => $provider]),
+                $this->redirectUri($provider),
                 $transaction['code_verifier'],
                 $transaction['nonce'],
             );
+
+            $claimIssuer = is_string($claims['iss'] ?? null) ? $claims['iss'] : null;
+            $claimSubject = is_string($claims['sub'] ?? null) ? $claims['sub'] : null;
+            $identityHash = $claimIssuer !== null && $claimSubject !== null
+                ? OidcIdentityHasher::hash($claimIssuer, $claimSubject)
+                : null;
+
+            Log::debug('SSO identity verified from the ID token.', [
+                'provider' => $provider,
+                'stage' => 'oidc_authentication',
+                'identity_hash' => $identityHash,
+                'identity_issuer' => $claimIssuer,
+            ]);
+
+            Log::debug('SSO ID token claims received (sensitive claims redacted).', [
+                'provider' => $provider,
+                'stage' => 'oidc_authentication',
+                'identity_hash' => $identityHash,
+                'claims' => SsoClaimRedactor::redact($claims),
+            ]);
 
             $stage = 'role_mapping';
             $groups = $oidc->claimList($provider, $claims, 'groups_claim', 'groups');
 
             if ($groups === null) {
-                return $this->rejectLogin($provider, 'authorization', 'groups_claim_invalid', $panel);
+                return $this->rejectLogin($provider, 'authorization', 'groups_claim_invalid', $panel, $identityHash);
             }
 
             $role = $roles->map($provider, $claims, $groups);
 
             if ($role === null) {
-                return $this->rejectLogin($provider, 'authorization', 'no_role_mapping', $panel);
+                Log::debug('SSO role mapping produced no role.', [
+                    'provider' => $provider,
+                    'stage' => 'role_mapping',
+                    'identity_hash' => $identityHash,
+                    'group_count' => count($groups),
+                ]);
+
+                return $this->rejectLogin($provider, 'authorization', 'no_role_mapping', $panel, $identityHash);
             }
+
+            Log::debug('SSO role mapped.', [
+                'provider' => $provider,
+                'stage' => 'role_mapping',
+                'identity_hash' => $identityHash,
+                'role' => $role,
+                'group_count' => count($groups),
+            ]);
 
             $stage = 'account_resolution';
             if (! $container->bound(UserResolver::class)) {
-                return $this->rejectLogin($provider, 'account_resolution', 'user_resolver_unavailable', $panel);
+                return $this->rejectLogin($provider, 'account_resolution', 'user_resolver_unavailable', $panel, $identityHash);
             }
 
+            $resolver = $container->make(UserResolver::class);
+
+            Log::debug('SSO resolving the local account for the verified identity.', [
+                'provider' => $provider,
+                'stage' => 'account_resolution',
+                'identity_hash' => $identityHash,
+                'resolver' => $resolver::class,
+                'panel_id' => $panel->getId(),
+                'guard' => $panel->getAuthGuard(),
+                'role' => $role,
+            ]);
+
             try {
-                $user = $container->make(UserResolver::class)->resolve($provider, $claims, $panel, $role);
+                $user = $resolver->resolve($provider, $claims, $panel, $role);
             } catch (SsoLinkPending $pending) {
                 Log::debug('SSO sign-in awaiting account link.', ['provider' => $provider, 'stage' => 'account_resolution']);
 
-                return redirect()->to($panel->getLoginUrl() ?? url('/'))->with('sso_notice', $pending->getMessage());
+                $notice = $pending->isDefaultMessage()
+                    ? SsoTranslator::deferred('notices.link_pending')
+                    : $pending->getMessage();
+
+                return redirect()->to($panel->getLoginUrl() ?? url('/'))->with('sso_notice', $notice);
             }
 
             if ($user === null) {
+                Log::warning('SSO account resolution returned no user.', [
+                    'provider' => $provider,
+                    'stage' => 'account_resolution',
+                    'identity_hash' => $identityHash,
+                    'resolver' => $resolver::class,
+                    'panel_id' => $panel->getId(),
+                    'role' => $role,
+                ]);
+
                 return $this->failedLogin($provider, $panel);
             }
 
+            Log::debug('SSO local account resolved.', [
+                'provider' => $provider,
+                'stage' => 'account_resolution',
+                'identity_hash' => $identityHash,
+                'user_id' => $user->getAuthIdentifier(),
+                'user_class' => $user::class,
+            ]);
+
             $stage = 'authorization';
             if (! $user->canAccessPanel($panel)) {
-                return $this->rejectLogin($provider, 'authorization', 'local_panel_access_denied', $panel);
+                Log::info('SSO resolved user cannot access the panel.', [
+                    'provider' => $provider,
+                    'stage' => 'authorization',
+                    'identity_hash' => $identityHash,
+                    'user_id' => $user->getAuthIdentifier(),
+                    'panel_id' => $panel->getId(),
+                ]);
+
+                return $this->rejectLogin($provider, 'authorization', 'local_panel_access_denied', $panel, $identityHash);
+            }
+
+            $stage = 'role_assignment';
+            if ($container->bound(RoleAssigner::class)) {
+                $guard = $panel->getAuthGuard();
+
+                Log::debug('SSO applying the mapped role to the local account.', [
+                    'provider' => $provider,
+                    'stage' => 'role_assignment',
+                    'identity_hash' => $identityHash,
+                    'user_id' => $user->getAuthIdentifier(),
+                    'role' => $role,
+                    'guard' => $guard,
+                ]);
+
+                try {
+                    $container->make(RoleAssigner::class)->assign($user, $role, $provider, $guard, $claims);
+                } catch (Throwable) {
+                    // ConfigRoleAssigner (or a custom implementation) has already logged the failure.
+                    if ($this->roleAssignmentFailsClosed($provider)) {
+                        return $this->failedLogin($provider, $panel);
+                    }
+                }
             }
 
             $panelUrl = $panel->getUrl();
@@ -198,7 +315,13 @@ class SsoLoginController
                 $panel->auth()->login($user);
                 $request->session()->regenerate();
 
-                Log::debug('SSO sign-in succeeded.', ['provider' => $provider, 'stage' => 'callback', 'result' => 'authenticated']);
+                Log::debug('SSO sign-in succeeded.', [
+                    'provider' => $provider,
+                    'stage' => 'callback',
+                    'result' => 'authenticated',
+                    'user_id' => $user->getAuthIdentifier(),
+                    'panel_id' => $panel->getId(),
+                ]);
 
                 return redirect()->to($panelUrl);
             } finally {
@@ -226,6 +349,32 @@ class SsoLoginController
         $panel = $panelId === null ? $this->defaultPanel() : Filament::getPanel($panelId);
 
         return $panel?->hasPlugin(SsoPlugin::ID) ? $panel : null;
+    }
+
+    private function redirectUri(string $provider): string
+    {
+        $configured = config("sso.providers.{$provider}.redirect_uri");
+
+        return is_string($configured) && $configured !== ''
+            ? $configured
+            : route('sso.callback', ['provider' => $provider]);
+    }
+
+    private function panelAllowsProvider(Panel $panel, string $provider): bool
+    {
+        $plugin = $panel->getPlugin(SsoPlugin::ID);
+
+        return $plugin instanceof SsoPlugin && $plugin->allowsProvider($provider);
+    }
+
+    private function roleAssignmentFailsClosed(string $provider): bool
+    {
+        $providerConfig = config("sso.providers.{$provider}.role_assignment");
+        $value = is_array($providerConfig) && array_key_exists('fail_on_error', $providerConfig)
+            ? $providerConfig['fail_on_error']
+            : config('sso.role_assignment.fail_on_error', false);
+
+        return filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? false;
     }
 
     /**
@@ -296,6 +445,14 @@ class SsoLoginController
         $request->session()->regenerate(true);
         $challenge->beforeChallenge($user, $multiFactorProvider);
 
+        Log::debug('SSO multi-factor challenge started.', [
+            'provider' => $provider,
+            'stage' => 'multi_factor',
+            'user_id' => $user->getAuthIdentifier(),
+            'panel_id' => $panel->getId(),
+            'multi_factor_provider' => $multiFactorProvider::class,
+        ]);
+
         $request->session()->put('sso.mfa', [
             'identifier' => $user->getAuthIdentifier(),
             'user_key' => Filament::getUserScopedAuthIdentifier($user),
@@ -309,13 +466,23 @@ class SsoLoginController
         return redirect()->to($panel->route('sso.mfa'));
     }
 
-    private function rejectLogin(string $provider, string $stage, string $reason, ?Panel $panel = null): RedirectResponse
+    private function rejectLogin(string $provider, string $stage, string $reason, ?Panel $panel = null, ?string $identityHash = null): RedirectResponse
     {
-        Log::debug('SSO sign-in rejected.', [
+        $context = [
             'provider' => $provider,
             'stage' => $stage,
             'reason' => $reason,
-        ]);
+        ];
+
+        if ($identityHash !== null) {
+            $context['identity_hash'] = $identityHash;
+        }
+
+        if ($panel !== null) {
+            $context['panel_id'] = $panel->getId();
+        }
+
+        Log::debug('SSO sign-in rejected.', $context);
 
         return $this->failedLogin($provider, $panel);
     }
@@ -347,6 +514,6 @@ class SsoLoginController
 
         return redirect()
             ->to($loginUrl)
-            ->with('sso_error', "Sign-in with {$name} failed. Please try again.");
+            ->with('sso_error', SsoTranslator::deferred('errors.sign_in_failed', ['name' => $name]));
     }
 }

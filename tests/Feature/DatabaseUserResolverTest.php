@@ -10,6 +10,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Auth\User as AuthenticatableUser;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Livewire\LivewireServiceProvider;
@@ -217,6 +218,63 @@ class DatabaseUserResolverTest extends TestCase
         ], $panel, ConfigRoleMapper::DEFAULT_ROLE));
     }
 
+    public function test_resolver_logs_a_successful_link_without_the_raw_subject_or_issuer(): void
+    {
+        $this->createMigratedSchema();
+        $this->configureAuthProviders();
+        $userId = DB::table('users')->insertGetId(['name' => 'Logged user', 'active' => true]);
+        DB::table('user_identities')->insert([
+            'user_id' => $userId,
+            'provider' => 'workforce',
+            'identity_hash' => OidcIdentityHasher::hash('https://issuer.example.test', 'subject-123'),
+            'linked_at' => now(),
+        ]);
+        $panel = Panel::make()->id('admin')->authGuard('sso-panel');
+
+        Log::spy();
+
+        $user = (new DatabaseUserResolver)->resolve('workforce', [
+            'iss' => 'https://issuer.example.test',
+            'sub' => 'subject-123',
+        ], $panel, ConfigRoleMapper::DEFAULT_ROLE);
+
+        $this->assertNotNull($user);
+        Log::shouldHaveReceived('info')
+            ->once()
+            ->withArgs(static function (string $message, array $context) use ($userId): bool {
+                return $message === 'SSO user resolved from the identity link.'
+                    && $context['provider'] === 'workforce'
+                    && $context['user_id'] === $userId
+                    && preg_match('/^[a-f0-9]{64}$/', $context['identity_hash']) === 1
+                    && ! in_array('subject-123', $context, true)
+                    && ! in_array('https://issuer.example.test', $context, true);
+            });
+    }
+
+    public function test_resolver_logs_the_reason_when_the_identity_is_not_linked(): void
+    {
+        $this->createMigratedSchema();
+        $this->configureAuthProviders();
+        config([
+            'sso.provisioning.link_by_email' => false,
+            'sso.provisioning.create_users' => false,
+        ]);
+        $panel = Panel::make()->id('admin')->authGuard('sso-panel');
+
+        Log::spy();
+
+        $this->assertNull((new DatabaseUserResolver)->resolve('workforce', [
+            'iss' => 'https://issuer.example.test',
+            'sub' => 'unknown-subject',
+        ], $panel, ConfigRoleMapper::DEFAULT_ROLE));
+
+        Log::shouldHaveReceived('warning')
+            ->once()
+            ->with('SSO user resolution failed.', \Mockery::on(static fn (array $context): bool => $context['reason'] === 'identity_not_linked'
+                && $context['component'] === 'database_user_resolver'
+                && $context['provider'] === 'workforce'));
+    }
+
     public function test_callback_logs_in_a_prelinked_active_user_using_the_database_resolver(): void
     {
         [$response, $panel] = $this->completeDatabaseCallback(true);
@@ -311,7 +369,9 @@ class DatabaseUserResolverTest extends TestCase
         Schema::create('users', function (Blueprint $table): void {
             $table->id();
             $table->string('name');
-            $table->boolean('active');
+            $table->string('email')->nullable()->unique();
+            $table->timestamp('email_verified_at')->nullable();
+            $table->boolean('active')->default(true);
         });
     }
 

@@ -18,21 +18,31 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Locked;
+use Ssulima\FilamentSso\Services\SsoTranslator;
 
 class SsoMfaChallenge extends SimplePage
 {
     use RestrictsFileUploadsToSchemaComponents;
 
-    protected static ?string $title = 'Verify your identity';
-
-    protected ?string $heading = 'Verify your identity';
-
-    protected ?string $subheading = 'Enter a verification code to complete sign-in.';
-
     public array $data = [];
 
     #[Locked]
     public ?string $challengeId = null;
+
+    public function getTitle(): string
+    {
+        return SsoTranslator::get('mfa.title');
+    }
+
+    public function getHeading(): ?string
+    {
+        return SsoTranslator::get('mfa.heading');
+    }
+
+    public function getSubheading(): ?string
+    {
+        return SsoTranslator::get('mfa.subheading');
+    }
 
     #[Unexposed]
     public function mount(): void
@@ -59,7 +69,7 @@ class SsoMfaChallenge extends SimplePage
         if ($challenge->isRateLimited($user)) {
             $this->forgetChallenge();
             throw ValidationException::withMessages([
-                'data.multiFactor' => 'Too many verification attempts. Please start again later.',
+                'data.multiFactor' => SsoTranslator::get('mfa.rate_limited'),
             ]);
         }
 
@@ -154,7 +164,12 @@ class SsoMfaChallenge extends SimplePage
             return null;
         }
 
-        $user = $panel->auth()->getProvider()->retrieveById($context['identifier'] ?? null);
+        $user = null;
+        $guard = $panel->auth();
+
+        if (method_exists($guard, 'getProvider')) {
+            $user = $guard->getProvider()->retrieveById($context['identifier'] ?? null);
+        }
 
         if (
             ! ($user instanceof Authenticatable && $user instanceof FilamentUser)
@@ -178,6 +193,6 @@ class SsoMfaChallenge extends SimplePage
     private function redirectToLogin(?\Filament\Panel $panel): RedirectResponse
     {
         return redirect()->to($panel?->getLoginUrl() ?? url('/'))
-            ->with('sso_notice', 'Your sign-in session has expired. Please start again.');
+            ->with('sso_notice', SsoTranslator::deferred('errors.session_expired'));
     }
 }

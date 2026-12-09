@@ -147,9 +147,18 @@ class OidcClient
 
     public function isConfigured(string $provider): bool
     {
-        return $this->provider($provider) !== null
-            && $this->setting($provider, 'enabled') !== false
-            && $this->configuredIssuer($provider) !== null
+        if ($this->provider($provider) === null) {
+            return false;
+        }
+
+        $enabled = $this->setting($provider, 'enabled');
+
+        if ($enabled !== null
+            && filter_var($enabled, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) === false) {
+            return false;
+        }
+
+        return $this->configuredIssuer($provider) !== null
             && is_string($this->setting($provider, 'client_id'))
             && $this->setting($provider, 'client_id') !== ''
             && is_string($this->setting($provider, 'client_secret'))
@@ -195,7 +204,19 @@ class OidcClient
 
     public function identityHash(string $issuer, string $subject): string
     {
-        return hash('sha256', $issuer."\0".$subject);
+        return OidcIdentityHasher::hash($issuer, $subject);
+    }
+
+    /**
+     * Fetches and validates the provider's discovery document without starting a sign-in.
+     *
+     * @return array{authorization_endpoint: string, token_endpoint: string, jwks_uri: string}
+     *
+     * @throws OidcException
+     */
+    public function metadata(string $provider): array
+    {
+        return $this->discover($provider);
     }
 
     /**

@@ -75,6 +75,33 @@ class SsoRoutesTest extends TestCase
         $this->assertArrayHasKey('created_at', $transaction);
     }
 
+    public function test_redirect_rejects_a_provider_that_the_panel_does_not_allow(): void
+    {
+        app(PanelRegistry::class)->register(
+            Panel::make()->id('admin')->path('admin')->login()->plugin(SsoPlugin::make()->providers(['other'])),
+        );
+        Route::get('/admin/login', static fn () => 'login')->name('filament.admin.auth.login');
+
+        $this->get('/auth/sso/workforce?panel_id=admin')
+            ->assertRedirect(route('filament.admin.auth.login'))
+            ->assertSessionHas('sso_error');
+    }
+
+    public function test_redirect_rejects_an_unknown_or_external_panel_id(): void
+    {
+        app(PanelRegistry::class)->register(
+            Panel::make()->id('admin')->path('admin')->login()->plugin(SsoPlugin::make()),
+        );
+
+        $this->get('/auth/sso/workforce?panel_id='.urlencode('https://evil.example.test'))
+            ->assertRedirect('/')
+            ->assertSessionHas('sso_error');
+
+        $this->get('/auth/sso/workforce?panel_id[]=admin')
+            ->assertRedirect('/')
+            ->assertSessionHas('sso_error');
+    }
+
     public function test_callback_rejects_a_state_mismatch_without_consuming_the_transaction(): void
     {
         $state = 'expected-state';
@@ -93,7 +120,10 @@ class SsoRoutesTest extends TestCase
         $response = $this->get('/auth/sso/workforce/callback?state=wrong-state&code=authorization-code');
 
         $response->assertRedirect('/');
-        $response->assertSessionHas('sso_error', 'Sign-in with Workforce failed. Please try again.');
+        $this->assertSame(
+            'Sign-in with Workforce failed. Please try again.',
+            \Ssulima\FilamentSso\Services\SsoTranslator::fromDeferred(session('sso_error')),
+        );
         $this->assertSame([$stateKey => $transaction], session('sso.oidc'));
     }
 
