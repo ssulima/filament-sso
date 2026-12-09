@@ -125,7 +125,7 @@ Use the bypass only when your organization explicitly trusts that the identity p
 'default_role' => null,                 // null = deny unmatched sign-ins
 ```
 
-A provider's `default_role` overrides the global value. Setting it to `null` explicitly disables the global fallback for that provider; omitting it inherits the global value. With no matching or default role, sign-in is denied.
+Every group that matches `group_map` contributes a role; every name in `roles_claim` that exists in `role_map` contributes a role. All matched roles are assigned, while `role_priority` orders them so the highest-priority one becomes the primary role for `UserResolver` and single-value storage. A provider's `default_role` overrides the global value. Setting it to `null` explicitly disables the global fallback for that provider; omitting it inherits the global value. With no matching or default role, sign-in is denied.
 
 For applications without a role system, where access depends on whether the local user is active, set the sentinel `ConfigRoleMapper::DEFAULT_ROLE`:
 

@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Ssulima\FilamentSso\Contracts\MultiRoleAssigner;
 use Ssulima\FilamentSso\Contracts\RoleAssigner;
 use Ssulima\FilamentSso\Exceptions\RoleAssignmentException;
 use Throwable;
@@ -24,11 +25,25 @@ use Throwable;
  *
  * A provider may override any option under `sso.providers.{provider}.role_assignment`.
  */
-class ConfigRoleAssigner implements RoleAssigner
+class ConfigRoleAssigner implements RoleAssigner, MultiRoleAssigner
 {
     public function assign(Authenticatable&FilamentUser $user, string $role, string $provider, ?string $guard = null, array $claims = []): void
     {
+        $this->assignMany($user, [$role], $provider, $guard, $claims);
+    }
+
+    /**
+     * @param  list<string>  $roles
+     */
+    public function assignMany(Authenticatable&FilamentUser $user, array $roles, string $provider, ?string $guard = null, array $claims = []): void
+    {
         if (! $user instanceof Model) {
+            return;
+        }
+
+        $roles = $this->normalizeRoles($roles);
+
+        if ($roles === []) {
             return;
         }
 
@@ -45,6 +60,7 @@ class ConfigRoleAssigner implements RoleAssigner
                 'component' => 'role_assigner',
                 'provider' => $provider,
                 'user_id' => $user->getKey(),
+                'roles' => $roles,
             ]);
 
             return;
@@ -58,18 +74,19 @@ class ConfigRoleAssigner implements RoleAssigner
                 'component' => 'role_assigner',
                 'provider' => $provider,
                 'user_id' => $user->getKey(),
+                'roles' => $roles,
             ]);
 
             return;
         }
 
         try {
-            $user->getConnection()->transaction(function () use ($config, $drivers, $user, $role, $provider, $guard, $claims, $teamId): void {
+            $user->getConnection()->transaction(function () use ($config, $drivers, $user, $roles, $provider, $guard, $claims, $teamId): void {
                 foreach ($drivers as $driver) {
                     match ($driver) {
-                        'column' => $this->assignColumn($config, $user, $role, $provider, $guard),
-                        'pivot' => $this->assignPivot($config, $user, $role, $provider, $guard),
-                        'roles_table' => $this->assignRolesTable($config, $user, $role, $provider, $guard, $claims, $teamId),
+                        'column' => $this->assignColumn($config, $user, $roles, $provider, $guard),
+                        'pivot' => $this->assignPivot($config, $user, $roles, $provider, $guard),
+                        'roles_table' => $this->assignRolesTable($config, $user, $roles, $provider, $guard, $claims, $teamId),
                         default => $this->skip($config, 'SSO role assignment driver is unknown.', [
                             'component' => 'role_assigner',
                             'provider' => $provider,
@@ -85,7 +102,8 @@ class ConfigRoleAssigner implements RoleAssigner
                 'component' => 'role_assigner',
                 'provider' => $provider,
                 'user_id' => $user->getKey(),
-                'role' => $role,
+                'role' => $roles[0],
+                'roles' => $roles,
                 'guard' => $guard,
                 'team_id' => $teamId,
                 'exception_type' => $exception::class,
@@ -96,9 +114,27 @@ class ConfigRoleAssigner implements RoleAssigner
     }
 
     /**
-     * @param  array<string, mixed>  $config
+     * @param  list<mixed>  $roles
+     * @return list<string>
      */
-    private function assignColumn(array $config, Model $user, string $role, string $provider, string $guard): void
+    private function normalizeRoles(array $roles): array
+    {
+        $normalized = [];
+
+        foreach ($roles as $role) {
+            if (is_string($role) && $role !== '') {
+                $normalized[] = $role;
+            }
+        }
+
+        return array_values(array_unique($normalized));
+    }
+
+    /**
+     * @param  array<string, mixed>  $config
+     * @param  list<string>  $roles
+     */
+    private function assignColumn(array $config, Model $user, array $roles, string $provider, string $guard): void
     {
         $column = $this->option($config, 'column.name', 'role');
 
@@ -107,6 +143,7 @@ class ConfigRoleAssigner implements RoleAssigner
                 'component' => 'role_assigner',
                 'provider' => $provider,
                 'column' => is_string($column) ? $column : get_debug_type($column),
+                'roles' => $roles,
             ]);
 
             return;
@@ -116,9 +153,10 @@ class ConfigRoleAssigner implements RoleAssigner
         $sync = $this->boolean($config['sync'] ?? false);
 
         if (! $multiple) {
-            $user->forceFill([$column => $role])->saveQuietly();
+            // A single-value column cannot hold several roles; store the highest-priority one.
+            $user->forceFill([$column => $roles[0]])->saveQuietly();
 
-            $this->logAssigned($provider, $user, $role, $guard, 'column', [
+            $this->logAssigned($provider, $user, $roles, $guard, 'column', [
                 'strategy' => 'database',
                 'column' => $column,
                 'multiple' => false,
@@ -127,32 +165,35 @@ class ConfigRoleAssigner implements RoleAssigner
             return;
         }
 
-        $roles = $this->readRoleList($user, $column);
+        $stored = $this->readRoleList($user, $column);
 
         if ($sync) {
-            $roles = [];
+            $stored = [];
         }
 
-        if (! in_array($role, $roles, true)) {
-            $roles[] = $role;
+        foreach ($roles as $role) {
+            if (! in_array($role, $stored, true)) {
+                $stored[] = $role;
+            }
         }
 
-        $roles = array_values(array_unique($roles));
-        $this->writeRoleList($user, $column, $roles, $this->option($config, 'column.cast', 'auto'));
+        $stored = array_values(array_unique($stored));
+        $this->writeRoleList($user, $column, $stored, $this->option($config, 'column.cast', 'auto'));
 
-        $this->logAssigned($provider, $user, $role, $guard, 'column', [
+        $this->logAssigned($provider, $user, $roles, $guard, 'column', [
             'strategy' => 'database',
             'column' => $column,
             'multiple' => true,
-            'roles' => $roles,
+            'roles' => $stored,
             'synced' => $sync,
         ]);
     }
 
     /**
      * @param  array<string, mixed>  $config
+     * @param  list<string>  $roles
      */
-    private function assignPivot(array $config, Model $user, string $role, string $provider, string $guard): void
+    private function assignPivot(array $config, Model $user, array $roles, string $provider, string $guard): void
     {
         $table = $this->option($config, 'pivot.table', 'user_roles');
         $userColumn = $this->option($config, 'pivot.user_column', 'user_id');
@@ -166,55 +207,78 @@ class ConfigRoleAssigner implements RoleAssigner
                 'component' => 'role_assigner',
                 'provider' => $provider,
                 'table' => is_string($table) ? $table : get_debug_type($table),
+                'roles' => $roles,
             ]);
 
             return;
         }
 
-        $value = $role;
+        $roleIdMap = $this->option($config, 'pivot.role_ids', []);
+        $values = [];
 
-        if ($roleValueType === 'id') {
-            $map = $this->option($config, 'pivot.role_ids', []);
-            $value = is_array($map) ? ($map[$role] ?? null) : null;
+        foreach ($roles as $role) {
+            $value = $role;
 
-            if ($value === null) {
-                $this->skip($config, 'SSO role assignment has no role id mapping.', [
-                    'component' => 'role_assigner',
-                    'provider' => $provider,
-                    'role' => $role,
-                ]);
+            if ($roleValueType === 'id') {
+                $value = is_array($roleIdMap) ? ($roleIdMap[$role] ?? null) : null;
 
-                return;
+                if ($value === null) {
+                    $this->skip($config, 'SSO role assignment has no role id mapping.', [
+                        'component' => 'role_assigner',
+                        'provider' => $provider,
+                        'role' => $role,
+                        'roles' => $roles,
+                    ]);
+
+                    continue;
+                }
             }
+
+            $values[] = $value;
+        }
+
+        $values = array_values(array_unique($values));
+
+        if ($values === []) {
+            return;
         }
 
         $connection = $user->getConnection();
-        $row = [$userColumn => $user->getKey(), $roleColumn => $value];
-
-        if (is_string($modelTypeColumn) && $modelTypeColumn !== '') {
-            $row[$modelTypeColumn] = is_string($modelType) && $modelType !== '' ? $modelType : $user->getMorphClass();
-        }
-
+        $modelType = is_string($modelType)
+            ? $modelType
+            : $user->getMorphClass();
+        $hasModelType = is_string($modelTypeColumn) && $modelTypeColumn !== '';
         $sync = $this->boolean($config['sync'] ?? false) === true;
 
         if ($sync) {
             $query = $connection->table($table)
-                ->where($userColumn, $user->getKey())
-                ->where($roleColumn, '!=', $value);
+                ->where($userColumn, $user->getKey());
 
-            if (is_string($modelTypeColumn) && $modelTypeColumn !== '') {
-                $query->where($modelTypeColumn, $row[$modelTypeColumn]);
+            if ($hasModelType) {
+                $query->where($modelTypeColumn, $modelType);
             }
 
             $query->delete();
         }
 
-        $connection->table($table)->insertOrIgnore([$row]);
+        $rows = [];
 
-        $this->logAssigned($provider, $user, $role, $guard, 'pivot', [
+        foreach ($values as $value) {
+            $row = [$userColumn => $user->getKey(), $roleColumn => $value];
+
+            if ($hasModelType) {
+                $row[$modelTypeColumn] = $modelType;
+            }
+
+            $rows[] = $row;
+        }
+
+        $connection->table($table)->insertOrIgnore($rows);
+
+        $this->logAssigned($provider, $user, $roles, $guard, 'pivot', [
             'strategy' => 'database',
             'table' => $table,
-            'role_value' => $value,
+            'role_values' => $values,
             'role_value_type' => $roleValueType,
             'synced' => $sync,
         ]);
@@ -222,16 +286,17 @@ class ConfigRoleAssigner implements RoleAssigner
 
     /**
      * @param  array<string, mixed>  $config
+     * @param  list<string>  $roles
      * @param  array<string, mixed>  $claims
      */
-    private function assignRolesTable(array $config, Model $user, string $role, string $provider, string $guard, array $claims, mixed $teamId): void
+    private function assignRolesTable(array $config, Model $user, array $roles, string $provider, string $guard, array $claims, mixed $teamId): void
     {
         $strategy = $this->option($config, 'roles_table.strategy', 'auto');
         $spatieRoleClass = $this->spatieRoleClass();
 
         if (($strategy === 'spatie' || ($strategy === 'auto' && $spatieRoleClass !== null))
             && method_exists($user, 'assignRole')) {
-            $this->assignWithSpatie($config, $user, $role, $provider, $guard, $teamId, $spatieRoleClass);
+            $this->assignWithSpatie($config, $user, $roles, $provider, $guard, $teamId, $spatieRoleClass);
 
             return;
         }
@@ -257,6 +322,7 @@ class ConfigRoleAssigner implements RoleAssigner
                 'provider' => $provider,
                 'roles_table' => is_string($rolesTable) ? $rolesTable : get_debug_type($rolesTable),
                 'pivot_table' => is_string($pivotTable) ? $pivotTable : get_debug_type($pivotTable),
+                'roles' => $roles,
             ]);
 
             return;
@@ -273,6 +339,7 @@ class ConfigRoleAssigner implements RoleAssigner
                     'team_column' => $teamColumn,
                     'roles_table' => $rolesTable,
                     'pivot_table' => $pivotTable,
+                    'roles' => $roles,
                 ]);
 
                 return;
@@ -286,73 +353,74 @@ class ConfigRoleAssigner implements RoleAssigner
         $guardColumn = is_string($rolesGuardColumn) && $this->hasColumnOnTable($user, $rolesTable, $rolesGuardColumn)
             ? $rolesGuardColumn
             : null;
+        $resolved = [];
 
-        $roleQuery = $connection->table($rolesTable)
-            ->whereRaw('LOWER('.$wrapped.') = ?', [mb_strtolower($role)]);
-
-        if ($guardColumn !== null) {
-            $roleQuery->where($guardColumn, $guard);
-        }
-
-        $roleId = null;
-
-        if ($teamColumn !== null) {
-            $roleId = (clone $roleQuery)->where($teamColumn, $teamId)->value($rolesIdColumn);
-
-            if ($roleId === null) {
-                // Spatie allows global roles with a NULL team alongside team roles.
-                $roleId = (clone $roleQuery)->whereNull($teamColumn)->value($rolesIdColumn);
-            }
-        } else {
-            $roleId = $roleQuery->value($rolesIdColumn);
-        }
-
-        if ($roleId === null) {
-            if (! $createMissing) {
-                $this->skip($config, 'SSO role assignment could not find the role.', [
-                    'component' => 'role_assigner',
-                    'provider' => $provider,
-                    'role' => $role,
-                    'guard' => $guard,
-                    'team_id' => $teamId,
-                    'roles_table' => $rolesTable,
-                ]);
-
-                return;
-            }
-
-            $attributes = [$roleNameColumn => $role];
+        foreach ($roles as $role) {
+            $roleQuery = $connection->table($rolesTable)
+                ->whereRaw('LOWER('.$wrapped.') = ?', [mb_strtolower($role)]);
 
             if ($guardColumn !== null) {
-                $attributes[$guardColumn] = $guard;
+                $roleQuery->where($guardColumn, $guard);
             }
+
+            $roleId = null;
 
             if ($teamColumn !== null) {
-                $attributes[$teamColumn] = $teamId;
+                $roleId = (clone $roleQuery)->where($teamColumn, $teamId)->value($rolesIdColumn);
+
+                if ($roleId === null) {
+                    // Spatie allows global roles with a NULL team alongside team roles.
+                    $roleId = (clone $roleQuery)->whereNull($teamColumn)->value($rolesIdColumn);
+                }
+            } else {
+                $roleId = $roleQuery->value($rolesIdColumn);
             }
 
-            $roleId = $connection->table($rolesTable)->insertGetId($attributes);
+            if ($roleId === null) {
+                if (! $createMissing) {
+                    $this->skip($config, 'SSO role assignment could not find the role.', [
+                        'component' => 'role_assigner',
+                        'provider' => $provider,
+                        'role' => $role,
+                        'guard' => $guard,
+                        'team_id' => $teamId,
+                        'roles_table' => $rolesTable,
+                        'roles' => $roles,
+                    ]);
+
+                    continue;
+                }
+
+                $attributes = [$roleNameColumn => $role];
+
+                if ($guardColumn !== null) {
+                    $attributes[$guardColumn] = $guard;
+                }
+
+                if ($teamColumn !== null) {
+                    $attributes[$teamColumn] = $teamId;
+                }
+
+                $roleId = $connection->table($rolesTable)->insertGetId($attributes);
+            }
+
+            $resolved[] = ['role' => $role, 'id' => $roleId];
         }
 
+        if ($resolved === []) {
+            return;
+        }
+
+        $roleIds = array_values(array_unique(array_column($resolved, 'id')));
         $modelType = is_string($modelType) && $modelType !== '' ? $modelType : $user->getMorphClass();
-        $row = [$userColumn => $user->getKey(), $roleColumn => $roleId];
-
-        if (is_string($modelTypeColumn) && $modelTypeColumn !== '') {
-            $row[$modelTypeColumn] = $modelType;
-        }
-
-        if ($teamColumn !== null) {
-            $row[$teamColumn] = $teamId;
-        }
-
+        $hasModelType = is_string($modelTypeColumn) && $modelTypeColumn !== '';
         $sync = $this->boolean($config['sync'] ?? false) === true;
 
         if ($sync) {
             $query = $connection->table($pivotTable)
-                ->where($userColumn, $user->getKey())
-                ->where($roleColumn, '!=', $roleId);
+                ->where($userColumn, $user->getKey());
 
-            if (is_string($modelTypeColumn) && $modelTypeColumn !== '') {
+            if ($hasModelType) {
                 $query->where($modelTypeColumn, $modelType);
             }
 
@@ -363,13 +431,29 @@ class ConfigRoleAssigner implements RoleAssigner
             $query->delete();
         }
 
-        $connection->table($pivotTable)->insertOrIgnore([$row]);
+        $rows = [];
 
-        $this->logAssigned($provider, $user, $role, $guard, 'roles_table', [
+        foreach ($roleIds as $roleId) {
+            $row = [$userColumn => $user->getKey(), $roleColumn => $roleId];
+
+            if ($hasModelType) {
+                $row[$modelTypeColumn] = $modelType;
+            }
+
+            if ($teamColumn !== null) {
+                $row[$teamColumn] = $teamId;
+            }
+
+            $rows[] = $row;
+        }
+
+        $connection->table($pivotTable)->insertOrIgnore($rows);
+
+        $this->logAssigned($provider, $user, $roles, $guard, 'roles_table', [
             'strategy' => 'database',
             'roles_table' => $rolesTable,
             'pivot_table' => $pivotTable,
-            'role_id' => $roleId,
+            'role_ids' => $roleIds,
             'model_type' => $modelType,
             'guard_column' => $guardColumn,
             'team_column' => $teamColumn,
@@ -380,8 +464,9 @@ class ConfigRoleAssigner implements RoleAssigner
 
     /**
      * @param  array<string, mixed>  $config
+     * @param  list<string>  $roles
      */
-    private function assignWithSpatie(array $config, Model $user, string $role, string $provider, string $guard, mixed $teamId, ?string $roleClass): void
+    private function assignWithSpatie(array $config, Model $user, array $roles, string $provider, string $guard, mixed $teamId, ?string $roleClass): void
     {
         $createMissing = $this->boolean($this->option($config, 'roles_table.create_missing_roles', false)) === true;
         $sync = $this->boolean($config['sync'] ?? false) === true;
@@ -392,7 +477,7 @@ class ConfigRoleAssigner implements RoleAssigner
 
         try {
             if ($teamId !== null) {
-                // Set the team context before resolving/assigning the role.
+                // Set the team context before resolving/assigning the roles.
                 if (function_exists('setPermissionsTeamId')) {
                     \setPermissionsTeamId($teamId);
                 } elseif (class_exists('Spatie\\Permission\\PermissionRegistrar')) {
@@ -404,28 +489,36 @@ class ConfigRoleAssigner implements RoleAssigner
                 }
             }
 
-            $roleObject = null;
+            $arguments = [];
+            $roleIds = [];
 
-            if ($roleClass !== null) {
-                $roleObject = $createMissing
-                    ? $roleClass::findOrCreate($role, $guard)
-                    : $roleClass::findByName($role, $guard);
+            foreach ($roles as $role) {
+                if ($roleClass !== null) {
+                    $roleObject = $createMissing
+                        ? $roleClass::findOrCreate($role, $guard)
+                        : $roleClass::findByName($role, $guard);
+
+                    $arguments[] = $roleObject;
+                    $roleIds[] = is_object($roleObject) && method_exists($roleObject, 'getKey')
+                        ? $roleObject->getKey()
+                        : null;
+                } else {
+                    $arguments[] = $role;
+                }
             }
 
-            $argument = $roleObject ?? $role;
-
             if ($sync && method_exists($user, 'syncRoles')) {
-                $user->syncRoles([$argument]);
+                $user->syncRoles($arguments);
                 $result = 'synced';
             } else {
-                $user->assignRole($argument);
+                $user->assignRole($arguments);
                 $result = 'assigned';
             }
 
-            $this->logAssigned($provider, $user, $role, $guard, 'roles_table', [
+            $this->logAssigned($provider, $user, $roles, $guard, 'roles_table', [
                 'strategy' => 'spatie',
                 'result' => $result,
-                'role_id' => is_object($roleObject) && method_exists($roleObject, 'getKey') ? $roleObject->getKey() : null,
+                'role_ids' => $roleIds,
                 'team_id' => $teamId,
                 'synced' => $sync,
             ]);
@@ -550,13 +643,17 @@ class ConfigRoleAssigner implements RoleAssigner
         $user->forceFill([$column => $value])->saveQuietly();
     }
 
-    private function logAssigned(string $provider, Model $user, string $role, string $guard, string $driver, array $extra = []): void
+    /**
+     * @param  list<string>  $roles
+     */
+    private function logAssigned(string $provider, Model $user, array $roles, string $guard, string $driver, array $extra = []): void
     {
         Log::info('SSO role assigned.', array_merge([
             'component' => 'role_assigner',
             'provider' => $provider,
             'user_id' => $user->getKey(),
-            'role' => $role,
+            'role' => $roles[0] ?? null,
+            'roles' => $roles,
             'guard' => $guard,
             'driver' => $driver,
         ], $extra));

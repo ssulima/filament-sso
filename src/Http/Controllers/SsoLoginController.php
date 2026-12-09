@@ -13,6 +13,8 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Ssulima\FilamentSso\Contracts\MultiRoleAssigner;
+use Ssulima\FilamentSso\Contracts\MultiRoleMapper;
 use Ssulima\FilamentSso\Contracts\RoleAssigner;
 use Ssulima\FilamentSso\Contracts\RoleMapper;
 use Ssulima\FilamentSso\Contracts\UserResolver;
@@ -187,9 +189,16 @@ class SsoLoginController
                 return $this->rejectLogin($provider, 'authorization', 'groups_claim_invalid', $panel, $identityHash);
             }
 
-            $role = $roles->map($provider, $claims, $groups);
+            $mappedRoles = $roles instanceof MultiRoleMapper
+                ? $roles->mapMany($provider, $claims, $groups)
+                : (($single = $roles->map($provider, $claims, $groups)) === null ? [] : [$single]);
 
-            if ($role === null) {
+            $mappedRoles = array_values(array_unique(array_filter(
+                $mappedRoles,
+                static fn (mixed $mappedRole): bool => is_string($mappedRole) && $mappedRole !== '',
+            )));
+
+            if ($mappedRoles === []) {
                 Log::debug('SSO role mapping produced no role.', [
                     'provider' => $provider,
                     'stage' => 'role_mapping',
@@ -200,11 +209,14 @@ class SsoLoginController
                 return $this->rejectLogin($provider, 'authorization', 'no_role_mapping', $panel, $identityHash);
             }
 
+            $role = $mappedRoles[0];
+
             Log::debug('SSO role mapped.', [
                 'provider' => $provider,
                 'stage' => 'role_mapping',
                 'identity_hash' => $identityHash,
                 'role' => $role,
+                'roles' => $mappedRoles,
                 'group_count' => count($groups),
             ]);
 
@@ -285,7 +297,13 @@ class SsoLoginController
                 ]);
 
                 try {
-                    $container->make(RoleAssigner::class)->assign($user, $role, $provider, $guard, $claims);
+                    $assigner = $container->make(RoleAssigner::class);
+
+                    if ($assigner instanceof MultiRoleAssigner) {
+                        $assigner->assignMany($user, $mappedRoles, $provider, $guard, $claims);
+                    } else {
+                        $assigner->assign($user, $role, $provider, $guard, $claims);
+                    }
                 } catch (Throwable) {
                     // ConfigRoleAssigner (or a custom implementation) has already logged the failure.
                     if ($this->roleAssignmentFailsClosed($provider)) {

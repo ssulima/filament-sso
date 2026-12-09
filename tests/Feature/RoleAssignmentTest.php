@@ -83,6 +83,133 @@ class RoleAssignmentTest extends TestCase
         $this->assertSame('administrator', DB::table('users')->where('id', $user->getKey())->value('role'));
     }
 
+    public function test_callback_maps_and_assigns_every_group_role(): void
+    {
+        $user = $this->createUser();
+
+        $panel = Panel::make()->id('dashboard')->path('dashboard')->login()->plugin(SsoPlugin::make());
+        app(PanelRegistry::class)->register($panel);
+
+        config([
+            'sso.providers.unicorn' => [
+                'name' => 'Unicorn',
+                'issuer' => 'https://idp.test',
+                'client_id' => 'client',
+                'client_secret' => 'secret',
+                'bypass_mfa' => true,
+                'groups_claim' => 'groups',
+                'group_map' => [
+                    'login-group' => 'login',
+                    'admin-group' => 'admin',
+                ],
+            ],
+            'sso.role_priority' => ['login', 'admin'],
+            'sso.default_role' => null,
+            'sso.role_assignment.enabled' => true,
+            'sso.role_assignment.drivers' => ['column'],
+            'sso.role_assignment.column.name' => 'roles',
+            'sso.role_assignment.column.multiple' => true,
+            'sso.role_assignment.column.cast' => 'json_string',
+            'sso.role_assignment.sync' => true,
+        ]);
+
+        $claims = [
+            'iss' => 'https://idp.test',
+            'sub' => 'subject-1',
+            'groups' => ['login-group', 'admin-group'],
+        ];
+        $oidc = \Mockery::mock(OidcClient::class);
+        $oidc->shouldReceive('isConfigured')->once()->andReturn(true);
+        $oidc->shouldReceive('authenticate')->once()->andReturn($claims);
+        $oidc->shouldReceive('claimList')->once()->andReturn(['login-group', 'admin-group']);
+        app()->instance(OidcClient::class, $oidc);
+
+        app()->instance(UserResolver::class, new class($user) implements UserResolver
+        {
+            public function __construct(private RoleAssignmentUser $user) {}
+
+            public function resolve(string $provider, array $claims, Panel $panel, string $role): (\Illuminate\Contracts\Auth\Authenticatable&\Filament\Models\Contracts\FilamentUser)|null
+            {
+                return $this->user;
+            }
+        });
+
+        $this->withSession(['sso.oidc' => [hash('sha256', 'expected-state') => [
+            'provider' => 'unicorn',
+            'state' => 'expected-state',
+            'nonce' => 'nonce',
+            'code_verifier' => 'verifier',
+            'expires_at' => now()->addMinutes(5)->timestamp,
+            'created_at' => now()->timestamp,
+            'panel_id' => 'dashboard',
+        ]]])->get('/auth/sso/unicorn/callback?state=expected-state&code=authorization-code')
+            ->assertRedirect($panel->getUrl());
+
+        $this->assertSame(
+            ['admin', 'login'],
+            json_decode((string) DB::table('users')->where('id', $user->getKey())->value('roles'), true),
+        );
+    }
+
+    public function test_assign_many_writes_every_role_to_the_array_column(): void
+    {
+        $user = $this->createUser();
+        config([
+            'sso.role_assignment.drivers' => ['column'],
+            'sso.role_assignment.column.name' => 'roles',
+            'sso.role_assignment.column.multiple' => true,
+            'sso.role_assignment.column.cast' => 'json_string',
+            'sso.role_assignment.sync' => true,
+        ]);
+
+        app(ConfigRoleAssigner::class)->assignMany($user, ['admin', 'login'], 'unicorn');
+
+        $this->assertSame(
+            ['admin', 'login'],
+            json_decode((string) DB::table('users')->where('id', $user->getKey())->value('roles'), true),
+        );
+    }
+
+    public function test_assign_many_writes_every_role_to_the_pivot_and_syncs(): void
+    {
+        $user = $this->createUser();
+        DB::table('user_roles')->insert(['user_id' => $user->getKey(), 'role' => 'stale']);
+        config([
+            'sso.role_assignment.drivers' => ['pivot'],
+            'sso.role_assignment.sync' => true,
+        ]);
+
+        app(ConfigRoleAssigner::class)->assignMany($user, ['admin', 'login'], 'unicorn');
+
+        $this->assertEqualsCanonicalizing(
+            ['admin', 'login'],
+            DB::table('user_roles')->where('user_id', $user->getKey())->pluck('role')->all(),
+        );
+    }
+
+    public function test_assign_many_writes_every_role_to_the_roles_table_and_syncs(): void
+    {
+        $user = $this->createUser();
+        $adminId = DB::table('roles')->insertGetId(['name' => 'admin', 'guard_name' => 'web']);
+        $loginId = DB::table('roles')->insertGetId(['name' => 'login', 'guard_name' => 'web']);
+        DB::table('model_has_roles')->insert([
+            'model_type' => RoleAssignmentUser::class,
+            'model_id' => $user->getKey(),
+            'role_id' => $adminId,
+        ]);
+        config([
+            'sso.role_assignment.drivers' => ['roles_table'],
+            'sso.role_assignment.sync' => true,
+        ]);
+
+        app(ConfigRoleAssigner::class)->assignMany($user, ['login', 'admin'], 'unicorn');
+
+        $this->assertEqualsCanonicalizing(
+            [$loginId, $adminId],
+            DB::table('model_has_roles')->where('model_id', $user->getKey())->pluck('role_id')->all(),
+        );
+    }
+
     public function test_column_driver_can_append_roles_as_a_json_array(): void
     {
         $user = $this->createUser();

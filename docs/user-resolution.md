@@ -78,7 +78,7 @@ All of these can be set per provider under `sso.providers.{key}.provisioning`.
 
 ## Role assignment
 
-Persisting the mapped role is opt-in and disabled by default. When enabled, it runs after every successfully resolved user (pre-linked, auto-linked, or provisioned) and after `canAccessPanel()` allows access:
+Persisting roles is opt-in and disabled by default. When enabled, it runs after every successfully resolved user (pre-linked, auto-linked, or provisioned) and after `canAccessPanel()` allows access. Every group that matches `group_map` (and every role name resolved through `roles_claim` + `role_map`) is assigned; `role_priority` only decides which one is the **primary** role passed to `UserResolver` and used by single-value storage:
 
 ```php
 // config/sso.php
@@ -125,13 +125,36 @@ Persisting the mapped role is opt-in and disabled by default. When enabled, it r
 ],
 ```
 
-- `column` writes the normalized role (lowercase) to a users-table column. With `multiple => true`, the column holds a list: `sync => false` appends the mapped role (deduplicated), `sync => true` replaces the list with the mapped role. `cast = auto` reads the model's cast (`array`, `json`, `collection`, `object`); without a cast it stores a JSON string.
-- `pivot` inserts one row per user; with `sync => true`, other roles for that user are removed first.
-- `roles_table` resolves the role by name (case-insensitively) **for the panel guard**, optionally creates it, and links it through the pivot. A unique index on the pivot is recommended so repeated sign-ins stay idempotent.
+- `column` writes the normalized role (lowercase) to a users-table column. With `multiple => true`, the column holds a list: `sync => false` appends the mapped roles (deduplicated), `sync => true` replaces the list with the mapped roles. `cast = auto` reads the model's cast (`array`, `json`, `collection`, `object`); without a cast it stores a JSON string. With `multiple => false`, only the highest-priority role is written.
+- `pivot` inserts one row per role; with `sync => true`, all existing rows for that user are replaced.
+- `roles_table` resolves each role by name (case-insensitively) **for the panel guard**, optionally creates it, and links it through the pivot. With `sync => true`, all existing rows for that user (and team) are replaced. A unique index on the pivot is recommended so repeated sign-ins stay idempotent.
 
 The `roles_table` driver is **Spatie/Shield-compatible**: with `strategy = auto` and `spatie/laravel-permission` installed, it uses the model's `HasRoles` trait (`assignRole()` / `syncRoles()`), so Spatie events and caches stay correct. Without Spatie it writes `roles` + `model_has_roles` directly, using `getMorphClass()` for `model_type` and `guard_name` for the role lookup. Set `strategy = database` to force direct writes or `spatie` to require the package. Guard-specific role names (`administrator` for `web` and for another panel guard) are resolved separately; if `roles_guard_column` is `null`, no guard filter is applied.
 
 Team-aware roles are enabled with `'teams' => true`. The team id is read from `team_claim` (or the static `team_id` fallback) and written to `roles.<team_foreign_key>` / `model_has_roles.<team_foreign_key>`. With the Spatie strategy the resolver sets `setPermissionsTeamId()` before resolving and assigning the role and restores the previous context afterwards; the database fallback prefers a team-specific role and then falls back to a global role with a `NULL` team. `sync` only removes roles for the current team. If teams are enabled and no team id is available, assignment is skipped with a warning (or fails closed with `fail_on_error`) instead of writing an ambiguous role; `sso:diagnose` reports a missing team column or team source.
+
+### Multiple roles from groups (for example `login` and `admin`)
+
+Map every group that should grant a role; all matches are assigned:
+
+```php
+'providers' => [
+    'unicorn' => [
+        // ...
+        'groups_claim' => 'groups',
+        'group_map' => [
+            'login-group' => 'login',
+            'admin-group' => 'admin',
+        ],
+    ],
+],
+
+'role_priority' => ['login', 'admin'], // admin is the primary role
+```
+
+A user in both groups gets both roles (`admin` first as primary). A user in `login-group` only gets `login`. `RoleMapper::map()` returns the primary role for `UserResolver`; `MultiRoleMapper::mapMany()` returns the full list. Built-in `ConfigRoleMapper` implements both. Custom mappers can implement `MultiRoleMapper` as well; custom assigners can implement `MultiRoleAssigner` to persist several roles.
+
+Storage behaviour: `column.multiple = true`, `pivot`, and `roles_table` store all mapped roles; a single-value `column` stores only the primary role.
 
 ### Roles stored as an array in `users.roles`
 

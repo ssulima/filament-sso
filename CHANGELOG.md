@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-09
+
+### Added
+
+- Multi-role mapping and assignment: every matching group is assigned, not only the highest-priority one. `MultiRoleMapper` and `MultiRoleAssigner` are backward-compatible extensions; the built-in mapper and assigner implement both.
+- Multi-role persistence for the `column` (array), `pivot`, and `roles_table` drivers, including Spatie `syncRoles()` and per-team sync.
+
 ## [1.0.1] - 2026-12-09
 
 ### Added

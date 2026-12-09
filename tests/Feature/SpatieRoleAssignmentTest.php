@@ -61,6 +61,26 @@ class SpatieRoleAssignmentTest extends TestCase
         ]);
     }
 
+    public function test_multi_role_assignment_through_spatie(): void
+    {
+        $this->migratePermissionTables();
+        Role::create(['name' => 'administrator', 'guard_name' => 'web']);
+        Role::create(['name' => 'viewer', 'guard_name' => 'web']);
+        $user = SpatieRoleTestUser::query()->create(['name' => 'Spatie User', 'email' => 'spatie@example.test']);
+        config(['sso.role_assignment.drivers' => ['roles_table']]);
+
+        $assigner = app(ConfigRoleAssigner::class);
+        $assigner->assignMany($user, ['administrator', 'viewer'], 'unicorn', 'web');
+
+        $this->assertTrue($user->fresh()->hasAllRoles(['administrator', 'viewer']));
+
+        config(['sso.role_assignment.sync' => true]);
+        $assigner->assignMany($user, ['administrator'], 'unicorn', 'web');
+
+        $this->assertTrue($user->fresh()->hasRole('administrator'));
+        $this->assertFalse($user->fresh()->hasRole('viewer'));
+    }
+
     public function test_auto_strategy_creates_a_missing_role_through_spatie(): void
     {
         $this->migratePermissionTables();

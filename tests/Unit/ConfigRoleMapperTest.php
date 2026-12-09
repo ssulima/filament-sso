@@ -22,6 +22,39 @@ class ConfigRoleMapperTest extends TestCase
         $this->assertSame('admin', $role);
     }
 
+    public function test_it_returns_every_mapped_role_with_the_highest_priority_first(): void
+    {
+        config([
+            'sso.providers.workforce.group_map' => [
+                'login-group' => 'login',
+                'admin-group' => 'admin',
+            ],
+            'sso.role_priority' => ['login', 'admin'],
+        ]);
+
+        $mapper = new ConfigRoleMapper;
+
+        $this->assertSame('admin', $mapper->map('workforce', [], ['login-group', 'admin-group']));
+        $this->assertSame(['admin', 'login'], $mapper->mapMany('workforce', [], ['login-group', 'admin-group']));
+        $this->assertSame(['login'], $mapper->mapMany('workforce', [], ['login-group']));
+    }
+
+    public function test_map_many_returns_the_default_or_an_empty_list(): void
+    {
+        config([
+            'sso.providers.workforce.default_role' => 'provider-user',
+            'sso.default_role' => 'global-user',
+        ]);
+
+        $mapper = new ConfigRoleMapper;
+
+        $this->assertSame(['provider-user'], $mapper->mapMany('workforce', [], []));
+
+        config(['sso.providers.workforce.default_role' => null]);
+
+        $this->assertSame([], $mapper->mapMany('workforce', [], []));
+    }
+
     public function test_it_maps_claimed_roles_and_uses_provider_default_before_global_default(): void
     {
         config([
